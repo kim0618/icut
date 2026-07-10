@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <title>icut</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
+  <link rel="stylesheet" href="/css/style.css" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="icon" href="/icons/icon-192.png" />
+  <meta name="theme-color" content="#ffffff" />
+</head>
+<body>
+  <div class="app">
+    <div class="content" style="display:flex;flex-direction:column;justify-content:center;padding:24px 20px 76px;overflow-y:auto;">
+      <div style="text-align:center;margin-bottom:30px;">
+        <div class="logo" style="font-size:34px;">i<span>cut</span></div>
+      </div>
+
+      <div class="login-center">
+      <h1 id="formTitle">로그인</h1>
+      <p class="subtitle" id="formSubtitle">사진을 예쁘게, icut에서</p>
+
+      <form id="authForm">
+        <div class="field">
+          <label for="username">아이디</label>
+          <div class="id-row">
+            <input id="username" type="text" autocomplete="username" required />
+            <button type="button" class="btn secondary check-btn" id="checkIdBtn" style="display:none;">중복확인</button>
+          </div>
+          <p class="hint-msg" id="idStatus"></p>
+        </div>
+        <div class="field">
+          <label for="password">비밀번호</label>
+          <input id="password" type="password" autocomplete="current-password" required />
+          <p class="hint-msg register-only" id="pwHint" style="display:none;">영문·숫자·특수문자 포함 8자 이상</p>
+        </div>
+        <div class="field register-only" id="nameField" style="display:none;">
+          <label for="name">이름</label>
+          <input id="name" type="text" autocomplete="name" maxlength="20" />
+        </div>
+        <div class="field register-only" id="genderField" style="display:none;">
+          <label>성별</label>
+          <div class="gender-group">
+            <button type="button" class="gender-btn" data-gender="female">여성</button>
+            <button type="button" class="gender-btn" data-gender="male">남성</button>
+          </div>
+        </div>
+        <p class="error-msg" id="errorMsg"></p>
+        <button type="submit" class="btn" id="submitBtn">로그인</button>
+      </form>
+
+      <p class="switch-line">
+        <span id="switchText">아직 계정이 없나요?</span>
+        <a id="switchLink">회원가입</a>
+      </p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script>
+    let mode = 'login';
+    let gender = '';
+    const form = document.getElementById('authForm');
+    const errorMsg = document.getElementById('errorMsg');
+    const submitBtn = document.getElementById('submitBtn');
+    const formTitle = document.getElementById('formTitle');
+    const formSubtitle = document.getElementById('formSubtitle');
+    const switchText = document.getElementById('switchText');
+    const switchLink = document.getElementById('switchLink');
+    const passwordInput = document.getElementById('password');
+    const registerFields = document.querySelectorAll('.register-only');
+    const genderBtns = document.querySelectorAll('.gender-btn');
+    const usernameInput = document.getElementById('username');
+    const checkIdBtn = document.getElementById('checkIdBtn');
+    const idStatus = document.getElementById('idStatus');
+    let availableUsername = null;
+
+    // 영문·숫자·특수문자 포함 8자 이상
+    const PW_RE = /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
+
+    function setMode(next) {
+      mode = next;
+      errorMsg.textContent = '';
+      idStatus.textContent = '';
+      idStatus.className = 'hint-msg';
+      availableUsername = null;
+      const isRegister = mode === 'register';
+      registerFields.forEach((el) => (el.style.display = isRegister ? 'block' : 'none'));
+      checkIdBtn.style.display = isRegister ? 'inline-flex' : 'none';
+      if (isRegister) {
+        formTitle.textContent = '회원가입';
+        formSubtitle.textContent = '이름과 성별을 함께 입력해 주세요';
+        submitBtn.textContent = '가입하기';
+        switchText.textContent = '이미 계정이 있나요?';
+        switchLink.textContent = '로그인';
+        passwordInput.autocomplete = 'new-password';
+      } else {
+        formTitle.textContent = '로그인';
+        formSubtitle.textContent = '사진을 예쁘게, icut에서';
+        submitBtn.textContent = '로그인';
+        switchText.textContent = '아직 계정이 없나요?';
+        switchLink.textContent = '회원가입';
+        passwordInput.autocomplete = 'current-password';
+      }
+    }
+
+    genderBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        gender = btn.dataset.gender;
+        genderBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    // 아이디를 바꾸면 중복확인 결과 초기화
+    usernameInput.addEventListener('input', () => {
+      availableUsername = null;
+      idStatus.textContent = '';
+      idStatus.className = 'hint-msg';
+    });
+
+    checkIdBtn.addEventListener('click', async () => {
+      const username = usernameInput.value.trim();
+      if (!username) {
+        idStatus.textContent = '아이디를 입력해 주세요.';
+        idStatus.className = 'hint-msg err';
+        return;
+      }
+      checkIdBtn.disabled = true;
+      try {
+        const r = await api.checkUsername(username);
+        if (!r.valid) {
+          idStatus.textContent = '아이디는 2~20자 영문/숫자/한글만 가능해요.';
+          idStatus.className = 'hint-msg err';
+          availableUsername = null;
+        } else if (r.available) {
+          idStatus.textContent = '사용할 수 있는 아이디예요.';
+          idStatus.className = 'hint-msg ok';
+          availableUsername = username;
+        } else {
+          idStatus.textContent = '이미 사용 중인 아이디예요.';
+          idStatus.className = 'hint-msg err';
+          availableUsername = null;
+        }
+      } catch (err) {
+        idStatus.textContent = '확인 중 오류가 났어요. 다시 시도해 주세요.';
+        idStatus.className = 'hint-msg err';
+      } finally {
+        checkIdBtn.disabled = false;
+      }
+    });
+
+    switchLink.addEventListener('click', () => setMode(mode === 'login' ? 'register' : 'login'));
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errorMsg.textContent = '';
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const name = document.getElementById('name').value.trim();
+
+      if (mode === 'register') {
+        if (availableUsername !== username) {
+          errorMsg.textContent = '아이디 중복확인을 해주세요.';
+          return;
+        }
+        if (!name) {
+          errorMsg.textContent = '이름을 입력해 주세요.';
+          return;
+        }
+        if (!gender) {
+          errorMsg.textContent = '성별을 선택해 주세요.';
+          return;
+        }
+        if (!PW_RE.test(password)) {
+          errorMsg.textContent = '비밀번호는 영문, 숫자, 특수문자를 모두 포함해 8자 이상이어야 해요.';
+          return;
+        }
+      }
+
+      submitBtn.disabled = true;
+      try {
+        if (mode === 'login') {
+          await api.login(username, password);
+        } else {
+          await api.register(username, password, name, gender);
+        }
+        // 다음 방문에 자동 입력되도록 아이디·비번 기억(세션은 유지 안 함)
+        try {
+          localStorage.setItem('icut_cred', JSON.stringify({ username, password }));
+        } catch (_) {}
+        window.location.href = '/app.html';
+      } catch (err) {
+        errorMsg.textContent = err.message;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    // 자동 로그인은 하지 않되, 지난번 아이디·비번을 미리 채워 한 번에 로그인
+    (function prefill() {
+      try {
+        const saved = JSON.parse(localStorage.getItem('icut_cred') || 'null');
+        if (saved && saved.username) {
+          usernameInput.value = saved.username;
+          passwordInput.value = saved.password || '';
+        }
+      } catch (_) {}
+    })();
+  </script>
+</body>
+</html>

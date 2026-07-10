@@ -1,0 +1,11 @@
+node_modules/
+
+# 사용자 데이터(계정·세션·업로드 사진) - 절대 커밋 금지
+data/users.json
+data/sessions.json
+data/uploads/
+
+# OS/에디터
+.DS_Store
+*.log
+npm-debug.log*
