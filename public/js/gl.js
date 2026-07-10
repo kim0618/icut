@@ -17,10 +17,12 @@ varying vec2 vUv;
 uniform sampler2D uSource;
 uniform sampler2D uDisplacement;
 uniform sampler2D uFaceMask;
+uniform sampler2D uPersonMask;
 uniform vec2 uBlurStep;
 
 uniform float uHasDisplacement;
 uniform float uHasFaceMask;
+uniform float uHasPersonMask;
 
 uniform float uSlim;
 uniform float uLegSlim;
@@ -74,7 +76,14 @@ void main() {
   float waistW = exp(-wt * wt);
   squeeze += uWaistSlim * 0.28 * waistW;
   squeeze = min(squeeze, 0.6);
-  uv.x = 0.5 + (uv.x - 0.5) * (1.0 - squeeze);
+  // 중앙부를 안쪽으로 당겨 얇게(슬림), 가장자리는 고정해 배경이 안 휘게.
+  float edgeMask = smoothstep(0.0, 0.15, uv.x) * (1.0 - smoothstep(0.80, 1.0, uv.x));
+  // 배경 고정: 인물 마스크가 있으면 슬림을 인물 영역에만 적용(배경은 그대로).
+  float personFactor = 1.0;
+  if (uHasPersonMask > 0.5) {
+    personFactor = texture2D(uPersonMask, vUv).r;
+  }
+  uv.x = uv.x + (uv.x - 0.5) * squeeze * edgeMask * personFactor;
 
   if (uHasDisplacement > 0.5) {
     vec2 disp = (texture2D(uDisplacement, vUv).rg - 0.5) * 2.0 * 0.35;
@@ -203,9 +212,11 @@ class GlowEngine {
     this.sourceTex = this._createTexture();
     this.displacementTex = this._createSolidTexture(128, 128);
     this.faceMaskTex = this._createSolidTexture(2, 2, [0, 0, 0, 255]);
+    this.personMaskTex = this._createSolidTexture(2, 2, [255, 255, 255, 255]);
 
     this.hasDisplacement = false;
     this.hasFaceMask = false;
+    this.hasPersonMask = false;
     this.imgWidth = 0;
     this.imgHeight = 0;
     this.blurStep = [0.006, 0.006];
@@ -273,6 +284,17 @@ class GlowEngine {
     this.hasFaceMask = true;
   }
 
+  setPersonMask(canvasOrNull) {
+    const gl = this.gl;
+    if (!canvasOrNull) {
+      this.hasPersonMask = false;
+      return;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.personMaskTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasOrNull);
+    this.hasPersonMask = true;
+  }
+
   setParams(partial) {
     Object.assign(this.params, partial);
   }
@@ -310,9 +332,14 @@ class GlowEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.faceMaskTex);
     gl.uniform1i(loc('uFaceMask'), 2);
 
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.personMaskTex);
+    gl.uniform1i(loc('uPersonMask'), 3);
+
     gl.uniform2f(loc('uBlurStep'), this.blurStep[0], this.blurStep[1]);
     gl.uniform1f(loc('uHasDisplacement'), this.hasDisplacement ? 1 : 0);
     gl.uniform1f(loc('uHasFaceMask'), this.hasFaceMask ? 1 : 0);
+    gl.uniform1f(loc('uHasPersonMask'), this.hasPersonMask ? 1 : 0);
 
     gl.uniform1f(loc('uSlim'), p.slim);
     gl.uniform1f(loc('uLegSlim'), p.legSlim);

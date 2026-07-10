@@ -1,7 +1,9 @@
-import { FaceLandmarker, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+import { FaceLandmarker, ImageSegmenter, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 
 const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const SEG_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
@@ -40,6 +42,59 @@ async function detectFaces(imgEl) {
   const fl = await ensureLandmarker();
   const result = fl.detect(imgEl);
   return result.faceLandmarks || [];
+}
+
+let segmenter = null;
+let segmenterPromise = null;
+
+async function ensureSegmenter() {
+  if (segmenter) return segmenter;
+  if (segmenterPromise) return segmenterPromise;
+  segmenterPromise = (async () => {
+    const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+    segmenter = await ImageSegmenter.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: SEG_MODEL_URL },
+      runningMode: 'IMAGE',
+      outputConfidenceMasks: true,
+      outputCategoryMask: false,
+    });
+    return segmenter;
+  })();
+  return segmenterPromise;
+}
+
+// 인물 마스크(흰색=인물) 캔버스 생성. 슬림을 인물 영역에만 적용해 배경 고정.
+async function segmentPerson(imgEl) {
+  const seg = await ensureSegmenter();
+  const result = seg.segment(imgEl);
+  const mask = result.confidenceMasks && result.confidenceMasks[0];
+  if (!mask) return null;
+  const w = mask.width;
+  const h = mask.height;
+  const arr = mask.getAsFloat32Array();
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    const v = Math.round(Math.min(1, Math.max(0, arr[i])) * 255);
+    imgData.data[i * 4] = v;
+    imgData.data[i * 4 + 1] = v;
+    imgData.data[i * 4 + 2] = v;
+    imgData.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+  if (mask.close) mask.close();
+
+  // 경계 부드럽게(페더링)
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const octx = out.getContext('2d');
+  octx.filter = 'blur(3px)';
+  octx.drawImage(canvas, 0, 0);
+  return out;
 }
 
 function convexHull(points) {
@@ -143,5 +198,5 @@ function applyFaceWarp(field, facesLandmarks, jawSlim, eyeEnlarge, faceShrink) {
   });
 }
 
-window.FaceModule = { detectFaces, buildFaceMaskCanvas, applyFaceWarp };
+window.FaceModule = { detectFaces, buildFaceMaskCanvas, applyFaceWarp, segmentPerson };
 window.dispatchEvent(new Event('facemodule-ready'));

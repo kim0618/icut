@@ -616,6 +616,11 @@ function onImageLoaded(img) {
   bodyField = createDisplacementField();
   engine.setFaceMask(null);
   engine.setDisplacement(null);
+  engine.setPersonMask(null);
+  personMaskCanvas = null;
+  bgLockOn = false;
+  document.getElementById('bgLockToggle').classList.remove('active');
+  document.getElementById('bgLockStatus').textContent = '';
   legLine = 0.55;
   engine.setParams({ ...DEFAULT_ADJUST, slim: 0, waistSlim: 0, legSlim: 0, legStretch: 0, legLine: 0.55, skinSmooth: 0, skinBrighten: 0 });
   syncFaceSlidersUI();
@@ -891,6 +896,50 @@ function autoEnhance() {
 }
 
 document.getElementById('autoBtn').addEventListener('click', autoEnhance);
+
+// 배경 고정 (인물 세그멘테이션)
+let bgLockOn = false;
+let personMaskCanvas = null; // 현재 사진의 인물 마스크 캐시
+document.getElementById('bgLockToggle').addEventListener('click', async () => {
+  const toggle = document.getElementById('bgLockToggle');
+  const status = document.getElementById('bgLockStatus');
+  if (!sourceImage) return;
+  bgLockOn = !bgLockOn;
+  toggle.classList.toggle('active', bgLockOn);
+  if (!bgLockOn) {
+    engine.setPersonMask(null);
+    status.textContent = '';
+    renderPreview();
+    return;
+  }
+  if (personMaskCanvas) {
+    engine.setPersonMask(personMaskCanvas);
+    status.textContent = '';
+    renderPreview();
+    return;
+  }
+  status.textContent = '인물 분석 중...';
+  try {
+    const FaceModule = await waitForFaceModule();
+    const mask = await FaceModule.segmentPerson(sourceImage);
+    if (!bgLockOn) return; // 그새 껐으면 무시
+    if (mask) {
+      personMaskCanvas = mask;
+      engine.setPersonMask(mask);
+      status.textContent = '';
+    } else {
+      status.textContent = '인물을 찾지 못했어요';
+      bgLockOn = false;
+      toggle.classList.remove('active');
+    }
+    renderPreview();
+  } catch (err) {
+    status.textContent = '배경 고정을 쓸 수 없어요';
+    bgLockOn = false;
+    toggle.classList.remove('active');
+    console.error(err);
+  }
+});
 
 // 잡티 제거 UI
 document.getElementById('healToggle').addEventListener('click', () => {
