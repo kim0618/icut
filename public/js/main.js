@@ -10,41 +10,66 @@ const ADJUST_SLIDERS = [
   { key: 'grain', label: '그레인', min: 0, max: 1, step: 0.01 },
 ];
 
+// 피부보정·피부톤은 0~1(양). 얼굴/몸매 모양 보정은 -1~1 양방향(가운데 0 = 원본).
 const FACE_SLIDERS = [
   { key: 'skinSmooth', label: '피부보정', min: 0, max: 1, step: 0.01 },
   { key: 'skinBrighten', label: '피부톤 밝게', min: 0, max: 1, step: 0.01 },
-  { key: 'faceShrink', label: '얼굴 작게', min: 0, max: 1, step: 0.01 },
-  { key: 'jawSlim', label: '갸름하게', min: 0, max: 1, step: 0.01 },
-  { key: 'eyeEnlarge', label: '눈 크게', min: 0, max: 1, step: 0.01 },
+  { key: 'teeth', label: '치아 미백', min: 0, max: 1, step: 0.01 },
+  { key: 'darkCircle', label: '다크서클', min: 0, max: 1, step: 0.01 },
+  { key: 'eyeBright', label: '눈 밝게', min: 0, max: 1, step: 0.01 },
+  { key: 'lipTint', label: '입술 톤', min: 0, max: 1, step: 0.01 },
+  { key: 'faceShrink', label: '얼굴 크기', min: -1, max: 1, step: 0.01 },
+  { key: 'jawSlim', label: '갸름하게', min: -1, max: 1, step: 0.01 },
+  { key: 'eyeEnlarge', label: '눈 크기', min: -1, max: 1, step: 0.01 },
 ];
 
+// 얼굴 탭에서 지오메트리(워프)를 바꾸는 키. 나머지는 색·마스크 파라미터.
+const FACE_WARP_KEYS = ['faceShrink', 'jawSlim', 'eyeEnlarge'];
+
 const BODY_SLIDERS = [
-  { key: 'slim', label: '전신 슬림', min: 0, max: 1, step: 0.01 },
-  { key: 'waistSlim', label: '허리 슬림', min: 0, max: 1, step: 0.01 },
-  { key: 'legSlim', label: '다리 슬림', min: 0, max: 1, step: 0.01 },
+  { key: 'slim', label: '전신 슬림', min: -1, max: 1, step: 0.01 },
+  { key: 'waistSlim', label: '허리 슬림', min: -1, max: 1, step: 0.01 },
+  { key: 'legSlim', label: '다리 슬림', min: -1, max: 1, step: 0.01 },
+  // 줄이기(음수)는 사진 아래 바깥 픽셀을 끌어와 줄무늬가 생기므로 늘리기 전용
   { key: 'legStretch', label: '다리 늘리기', min: 0, max: 1, step: 0.01 },
 ];
 
 const canvas = document.getElementById('glCanvas');
 const engine = new GlowEngine(canvas);
-let thumbEngine = null;
 let sourceImage = null;
 let activeFilterId = 'original';
-let showingOriginal = false;
-let holdTimer = null;
 let currentTab = 'filter';
 
 let faceLandmarksData = null;
-let faceParams = { skinSmooth: 0, skinBrighten: 0, faceShrink: 0, jawSlim: 0, eyeEnlarge: 0 };
+const FACE_PARAM_ZERO = {
+  skinSmooth: 0, skinBrighten: 0, faceShrink: 0, jawSlim: 0, eyeEnlarge: 0,
+  teeth: 0, darkCircle: 0, eyeBright: 0, lipTint: 0,
+};
+let faceParams = { ...FACE_PARAM_ZERO };
 let bodyField = createDisplacementField();
 
-let brushMode = '';
-let brushSize = 40;
-let brushStroking = false;
-let brushDirty = false;
-let lastBrushPoint = null;
-const undoStack = [];
-const UNDO_LIMIT = 20;
+// 되돌리기 히스토리(잡티 제거를 시간순으로 취소)
+const history = [];
+const HISTORY_LIMIT = 8;
+function updateUndoUI() {
+  const b = document.getElementById('undoBtn');
+  if (b) b.style.display = history.length ? 'flex' : 'none';
+}
+function pushHistory(entry) {
+  history.push(entry);
+  if (history.length > HISTORY_LIMIT) history.shift();
+  updateUndoUI();
+}
+function globalUndo() {
+  const entry = history.pop();
+  if (!entry) return;
+  if (entry.kind === 'heal' && editCtx) {
+    editCtx.putImageData(entry.data, 0, 0);
+    engine.loadImage(editCanvas);
+  }
+  renderPreview();
+  updateUndoUI();
+}
 
 // 뷰(줌/팬) 상태 - CSS transform으로 표시만 확대, WebGL 렌더는 그대로.
 // 브러시 좌표는 getBoundingClientRect가 transform을 반영하므로 자동으로 정확.
@@ -56,11 +81,12 @@ let cssH = 0;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 5;
 const activePointers = new Map(); // pointerId -> {x, y} (client 좌표)
-let gesture = null; // 'brush' | 'pan' | 'pinch'
+let gesture = null; // 'heal' | 'pan' | 'pinch'
 let pinchPrev = null; // {dist, mx, my}
 let panPrev = null; // {x, y}
 let legLine = 0.55;
 let legDragging = false;
+let compareOn = false;
 
 const wrapEl = document.getElementById('canvasWrap');
 const brushRing = document.getElementById('brushRing');
@@ -85,6 +111,37 @@ function applyTransform() {
     zoomBadge.style.display = zoom > 1.02 ? 'block' : 'none';
   }
   updateLegGuide();
+  if (compareOn) positionCompareDivider();
+  scheduleZoomRender();
+}
+
+// 줌하면 CSS 확대라 버퍼 픽셀이 그대로 늘어나 흐려진다.
+// 조작이 멈추면(디바운스) 줌 배율에 맞는 고해상도로 버퍼를 다시 그려 선명하게.
+// 상한은 편집 소스 해상도(EDIT_SRC_MAX) - 그 이상은 원천 디테일이 없어 의미 없음.
+let zoomRenderTimer = null;
+function scheduleZoomRender() {
+  clearTimeout(zoomRenderTimer);
+  zoomRenderTimer = setTimeout(() => {
+    if (!sourceImage || !cssW || !cssH) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const srcLong = Math.max(srcW(sourceImage), srcH(sourceImage));
+    const targetLong = Math.round(
+      Math.min(Math.max(cssW, cssH) * dpr * zoom, srcLong, ZOOM_BUFFER_MAX)
+    );
+    const curLong = Math.max(engine.canvas.width, engine.canvas.height);
+    if (Math.abs(targetLong - curLong) / Math.max(1, curLong) < 0.08) return;
+    const aspect = cssW / cssH;
+    let bw, bh;
+    if (aspect >= 1) {
+      bw = targetLong;
+      bh = Math.max(1, Math.round(targetLong / aspect));
+    } else {
+      bh = targetLong;
+      bw = Math.max(1, Math.round(targetLong * aspect));
+    }
+    engine.resize(bw, bh);
+    renderPreview();
+  }, 150);
 }
 
 function resetView() {
@@ -104,16 +161,6 @@ function updateLegGuide() {
   const y = rect.top - wrapRect.top + legLine * rect.height;
   legGuide.style.display = 'block';
   legGuide.style.top = `${y}px`;
-}
-
-function updateBrushRing(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
-  const dia = 2 * (brushSize / 600) * rect.width;
-  brushRing.style.width = `${dia}px`;
-  brushRing.style.height = `${dia}px`;
-  brushRing.style.left = `${clientX}px`;
-  brushRing.style.top = `${clientY}px`;
-  brushRing.style.display = 'block';
 }
 
 function hideBrushRing() {
@@ -136,12 +183,13 @@ function recomputeDisplacement() {
   engine.setDisplacement(isFieldEmpty(combined) ? null : fieldToImageData(combined));
 }
 
-// 항목 칩을 탭하면 아래에 슬라이더 하나만 뜨는 컴팩트 방식(패널이 짧아져 사진이 커짐).
+// 항목 칩을 탭하면 아래에 해당 컨트롤(슬라이더 또는 도구 패널)이 뜨는 통일 방식.
 let adjustGroup = null;
 let faceGroup = null;
 let bodyGroup = null;
 
-function buildParamGroup(container, sliders, getVal, setVal) {
+function buildControlGroup(container, sliders, getVal, setVal, tools) {
+  tools = tools || [];
   container.innerHTML = `
     <div class="param-chips"></div>
     <div class="param-slider">
@@ -149,29 +197,54 @@ function buildParamGroup(container, sliders, getVal, setVal) {
       <input type="range" class="prange" />
     </div>`;
   const chipsEl = container.querySelector('.param-chips');
+  const sliderEl = container.querySelector('.param-slider');
   const range = container.querySelector('.prange');
   const nameEl = container.querySelector('.pname');
   const valEl = container.querySelector('.pval');
-  chipsEl.innerHTML = sliders
-    .map((s) => `<button class="param-chip" data-key="${s.key}">${s.label}</button>`)
-    .join('');
-  let active = sliders[0].key;
 
-  function selectParam(key) {
+  const items = [
+    ...sliders.map((s) => ({ ...s, kind: 'slider' })),
+    ...tools.map((t) => ({ ...t, kind: 'tool' })),
+  ];
+  chipsEl.innerHTML = items
+    .map((c) => `<button class="param-chip" data-key="${c.key}">${c.label}</button>`)
+    .join('');
+  let active = null;
+
+  function hideTools() {
+    tools.forEach((t) => {
+      const el = document.getElementById(t.panelId);
+      if (el) el.style.display = 'none';
+    });
+  }
+
+  function select(key) {
+    const prev = items.find((c) => c.key === active);
+    if (prev && prev.kind === 'tool' && prev.onDeselect) prev.onDeselect();
     active = key;
-    const s = sliders.find((x) => x.key === key);
+    const item = items.find((c) => c.key === key);
     chipsEl.querySelectorAll('.param-chip').forEach((c) => c.classList.toggle('active', c.dataset.key === key));
-    range.min = s.min;
-    range.max = s.max;
-    range.step = s.step;
-    const v = getVal(key);
-    range.value = v;
-    nameEl.textContent = s.label;
-    valEl.textContent = Math.round(v * 100);
+    if (item.kind === 'slider') {
+      hideTools();
+      sliderEl.style.display = 'block';
+      range.min = item.min;
+      range.max = item.max;
+      range.step = item.step;
+      const v = getVal(key);
+      range.value = v;
+      nameEl.textContent = item.label;
+      valEl.textContent = Math.round(v * 100);
+    } else {
+      sliderEl.style.display = 'none';
+      hideTools();
+      const el = document.getElementById(item.panelId);
+      if (el) el.style.display = 'block';
+      if (item.onSelect) item.onSelect();
+    }
   }
 
   chipsEl.querySelectorAll('.param-chip').forEach((c) => {
-    c.addEventListener('click', () => selectParam(c.dataset.key));
+    c.addEventListener('click', () => select(c.dataset.key));
   });
   range.addEventListener('input', () => {
     const v = parseFloat(range.value);
@@ -179,24 +252,47 @@ function buildParamGroup(container, sliders, getVal, setVal) {
     valEl.textContent = Math.round(v * 100);
   });
 
-  selectParam(active);
-  return { syncActive: () => selectParam(active) };
+  select(sliders[0].key);
+  return {
+    syncActive: () => {
+      const item = items.find((c) => c.key === active);
+      if (item && item.kind === 'slider') {
+        range.value = getVal(active);
+        valEl.textContent = Math.round(getVal(active) * 100);
+      }
+    },
+    reset: () => select(sliders[0].key),
+  };
 }
 
 function buildFaceSliders() {
-  faceGroup = buildParamGroup(
+  faceGroup = buildControlGroup(
     document.getElementById('faceSliders'),
     FACE_SLIDERS,
     (k) => faceParams[k] ?? 0,
     (k, v) => {
       faceParams[k] = v;
-      if (k === 'skinSmooth' || k === 'skinBrighten') {
-        engine.setParams({ [k]: v });
-      } else {
+      if (FACE_WARP_KEYS.includes(k)) {
         recomputeDisplacement();
+      } else {
+        engine.setParams({ [k]: v });
       }
       renderPreview();
-    }
+    },
+    [
+      {
+        key: 'heal',
+        label: '🩹 잡티',
+        panelId: 'healControls',
+        onSelect: () => {
+          healOn = true;
+        },
+        onDeselect: () => {
+          healOn = false;
+          hideBrushRing();
+        },
+      },
+    ]
   );
 }
 
@@ -205,53 +301,29 @@ function syncFaceSlidersUI() {
 }
 
 function buildBodySliders() {
-  bodyGroup = buildParamGroup(
+  bodyGroup = buildControlGroup(
     document.getElementById('bodySliders'),
     BODY_SLIDERS,
     (k) => engine.params[k] ?? 0,
     (k, v) => {
       engine.setParams({ [k]: v });
       renderPreview();
-    }
+    },
+    [
+      {
+        key: 'bglock',
+        label: '🔒 배경 고정',
+        panelId: 'bgLockControls',
+        onSelect: () => {},
+        onDeselect: () => {},
+      },
+    ]
   );
 }
 
 function syncBodySlidersUI() {
   if (bodyGroup) bodyGroup.syncActive();
 }
-
-function updateUndoBtn() {
-  document.getElementById('undoBrushBtn').disabled = undoStack.length === 0;
-}
-
-function pushUndoSnapshot() {
-  undoStack.push(bodyField.slice());
-  if (undoStack.length > UNDO_LIMIT) undoStack.shift();
-  updateUndoBtn();
-}
-
-document.getElementById('undoBrushBtn').addEventListener('click', () => {
-  const prev = undoStack.pop();
-  if (!prev) return;
-  bodyField = prev;
-  recomputeDisplacement();
-  renderPreview();
-  updateUndoBtn();
-});
-
-document.getElementById('brushChips').addEventListener('click', (e) => {
-  const btn = e.target.closest('.chip');
-  if (!btn) return;
-  brushMode = btn.dataset.brush;
-  document.querySelectorAll('#brushChips .chip').forEach((c) => c.classList.toggle('active', c === btn));
-  document.getElementById('brushSizeRow').style.display = brushMode ? 'block' : 'none';
-});
-
-const brushSizeSlider = document.getElementById('slider-brushSize');
-brushSizeSlider.addEventListener('input', () => {
-  brushSize = parseFloat(brushSizeSlider.value);
-  document.getElementById('val-brushSize').textContent = brushSize;
-});
 
 function canvasPointToUv(e) {
   const rect = canvas.getBoundingClientRect();
@@ -260,71 +332,64 @@ function canvasPointToUv(e) {
   return [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))];
 }
 
-function brushLoop() {
-  if (brushDirty) {
-    recomputeDisplacement();
-    renderPreview();
-    brushDirty = false;
+let detectedFaceSize = 0;
+function faceSizeOf(lm) {
+  let minx = 1, maxx = 0, miny = 1, maxy = 0;
+  for (const p of lm) {
+    if (p.x < minx) minx = p.x;
+    if (p.x > maxx) maxx = p.x;
+    if (p.y < miny) miny = p.y;
+    if (p.y > maxy) maxy = p.y;
   }
-  requestAnimationFrame(brushLoop);
-}
-requestAnimationFrame(brushLoop);
-
-function paintBrush(uv) {
-  const r = brushSize / 600;
-  if (brushMode === 'push' && lastBrushPoint) {
-    const vx = uv[0] - lastBrushPoint[0];
-    const vy = uv[1] - lastBrushPoint[1];
-    if (Math.abs(vx) > 0.0001 || Math.abs(vy) > 0.0001) {
-      // 셰이더가 역매핑(uv += disp → 픽셀은 -disp로 이동)이므로 드래그 반대 부호로 적립해야
-      // 손가락을 따라 픽셀이 밀린다.
-      addPush(bodyField, uv[0], uv[1], -vx * 3, -vy * 3, r, 0.9);
-    }
-  } else if (brushMode === 'shrink') {
-    // 축소: 바깥 방향 변위 → 주변부가 안으로 당겨지며 대상이 작아진다.
-    addRadialPush(bodyField, uv[0], uv[1], r, 0.05, -1);
-  } else if (brushMode === 'grow') {
-    // 확대: 안쪽 방향 변위 → 중심부가 퍼지며 대상이 커진다.
-    addRadialPush(bodyField, uv[0], uv[1], r, 0.05, 1);
-  }
-  lastBrushPoint = uv;
-  brushDirty = true;
+  return Math.max(maxx - minx, maxy - miny);
 }
 
 async function detectFacesAndSetup(img) {
   const statusEl = document.getElementById('faceStatus');
-  const slidersEl = document.getElementById('faceSliders');
-  statusEl.style.display = 'block';
-  statusEl.textContent = '얼굴을 찾는 중...';
-  slidersEl.style.display = 'none';
+  statusEl.style.display = 'none';
   try {
     const FaceModule = await waitForFaceModule();
     const faces = await FaceModule.detectFaces(img);
     if (sourceImage !== img) return;
     faceLandmarksData = faces;
     if (!faces.length) {
-      statusEl.textContent = '얼굴을 찾지 못했어요';
+      statusEl.style.display = 'block';
+      statusEl.textContent = '얼굴을 못 찾아 피부·윤곽 보정은 제한돼요 (잡티 제거는 가능)';
       engine.setFaceMask(null);
+      engine.setPartsMask(null);
       return;
     }
-    statusEl.style.display = 'none';
-    slidersEl.style.display = 'block';
-    const maskCanvas = FaceModule.buildFaceMaskCanvas(faces, canvas.width, canvas.height);
-    engine.setFaceMask(maskCanvas);
-    faceParams.skinSmooth = 0.4;
+    // 마스크는 UV로 샘플되므로 해상도를 낮춰도 정합 유지(메모리·속도 절약).
+    const maskLong = 1000;
+    const ms = Math.min(1, maskLong / Math.max(canvas.width, canvas.height));
+    const mw = Math.max(1, Math.round(canvas.width * ms));
+    const mh = Math.max(1, Math.round(canvas.height * ms));
+    engine.setFaceMask(FaceModule.buildFaceMaskCanvas(faces, mw, mh));
+    // 부위 마스크(치아·입술·눈·다크서클)
+    try {
+      engine.setPartsMask(FaceModule.buildPartsMask(faces, mw, mh));
+    } catch (e) {
+      engine.setPartsMask(null);
+    }
+    // 스무딩 블러 반경·강도를 얼굴 크기에 맞춤(작은 얼굴이 뭉개지지 않게).
+    detectedFaceSize = faceSizeOf(faces[0]);
+    engine.setParams({ skinBlurScale: clamp(detectedFaceSize / 0.7, 0.12, 1) });
+    faceParams.skinSmooth = detectedFaceSize > 0.35 ? 0.4 : 0.2;
     engine.setParams({ skinSmooth: faceParams.skinSmooth, skinBrighten: faceParams.skinBrighten });
     syncFaceSlidersUI();
     recomputeDisplacement();
     renderPreview();
   } catch (err) {
+    statusEl.style.display = 'block';
     statusEl.textContent = '얼굴 인식을 사용할 수 없어요';
     console.error(err);
   }
 }
 
 const PREVIEW_MAX = 1100; // 표시(CSS) 크기 상한
-const BUFFER_MAX = 1920; // 실제 렌더 버퍼 상한 (성능 보호)
-const EDIT_SRC_MAX = 2048; // 편집용 소스 텍스처 상한
+const BUFFER_MAX = 1920; // 기본(줌 1배) 렌더 버퍼 상한
+const ZOOM_BUFFER_MAX = 2560; // 줌 시 재렌더 버퍼 상한
+const EDIT_SRC_MAX = 2560; // 편집용 소스 텍스처 상한(줌 디테일의 원천)
 
 const srcW = (o) => o.naturalWidth || o.width;
 const srcH = (o) => o.naturalHeight || o.height;
@@ -352,43 +417,39 @@ let originalEditData = null;
 let healOn = false;
 let healStroking = false;
 let healSizeVal = 18;
-let lastHealPt = null;
-const healUndo = [];
-const HEAL_UNDO_LIMIT = 4;
+let healStart = null; // 탭 판정용 시작 좌표
+let healMoved = false;
 const healTmp = document.createElement('canvas');
 
 function healActive() {
   return currentTab === 'face' && healOn && !!editCanvas;
 }
 
-function updateHealUndoBtn() {
-  const b = document.getElementById('healUndoBtn');
-  if (b) b.disabled = healUndo.length === 0;
-}
-
 function pushHealUndo() {
   if (!editCtx) return;
   try {
-    healUndo.push(editCtx.getImageData(0, 0, editCanvas.width, editCanvas.height));
-    if (healUndo.length > HEAL_UNDO_LIMIT) healUndo.shift();
+    pushHistory({ kind: 'heal', data: editCtx.getImageData(0, 0, editCanvas.width, editCanvas.height) });
   } catch (e) {
     /* getImageData 실패 시 무시 */
   }
-  updateHealUndoBtn();
 }
 
-// 이웃 패치 중 가장 매끄러운(분산 낮은=깨끗한 피부) 곳을 골라 잡티 위에 페더링으로 덮는다.
-function patchVariance(sx, sy, r) {
+// 이웃 패치의 매끄러움(분산)과 색 통계를 함께 본다.
+function patchStats(sx, sy, r) {
   const d = editCtx.getImageData(sx - r, sy - r, r * 2, r * 2).data;
-  let sum = 0, sum2 = 0, n = 0;
+  let sum = 0, sum2 = 0, sr = 0, sg = 0, sb = 0, n = 0;
   for (let i = 0; i < d.length; i += 16) {
-    const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const R = d[i], G = d[i + 1], B = d[i + 2];
+    const l = 0.299 * R + 0.587 * G + 0.114 * B;
     sum += l;
     sum2 += l * l;
+    sr += R;
+    sg += G;
+    sb += B;
     n++;
   }
   const mean = sum / n;
-  return sum2 / n - mean * mean;
+  return { variance: sum2 / n - mean * mean, r: sr / n, g: sg / n, b: sb / n };
 }
 
 function healAt(uv) {
@@ -402,18 +463,35 @@ function healAt(uv) {
   r = Math.max(5, Math.min(r, Math.floor(Math.min(W, H) / 2) - 2));
   if (cx < 0 || cy < 0 || cx >= W || cy >= H) return;
 
-  const dirs = [[0, 1], [0, -1], [1, 0], [-1, 0], [0.7, 0.7], [-0.7, 0.7], [0.7, -0.7], [-0.7, -0.7]];
-  const dist = Math.round(r * 2.4);
+  // 잡티 자리의 색 기준(잡티가 패치보다 작아 주변 피부색이 지배적).
+  // 매끄러움만 보면 하늘·옷 같은 "더 매끄러운 다른 재질"을 집어오므로,
+  // 색이 비슷한 후보 위주로 고르도록 색 거리에 큰 가중치를 준다.
+  const target = patchStats(
+    Math.min(Math.max(cx, r), W - r - 1),
+    Math.min(Math.max(cy, r), H - r - 1),
+    r
+  );
+  // 12방향 × 3거리로 더 촘촘히 후보 탐색, 색 일치에 큰 가중치(하늘·머리카락 등 오복사 방지).
+  const dirs = [];
+  for (let a = 0; a < 12; a++) {
+    dirs.push([Math.cos((a * Math.PI) / 6), Math.sin((a * Math.PI) / 6)]);
+  }
   let best = null;
-  let bestVar = Infinity;
-  for (const [dx, dy] of dirs) {
-    const sx = cx + Math.round(dx * dist);
-    const sy = cy + Math.round(dy * dist);
-    if (sx - r < 0 || sy - r < 0 || sx + r >= W || sy + r >= H) continue;
-    const v = patchVariance(sx, sy, r);
-    if (v < bestVar) {
-      bestVar = v;
-      best = [sx, sy];
+  let bestScore = Infinity;
+  for (const mult of [2.0, 2.6, 3.3]) {
+    for (const [dx, dy] of dirs) {
+      const sx = cx + Math.round(dx * r * mult);
+      const sy = cy + Math.round(dy * r * mult);
+      if (sx - r < 0 || sy - r < 0 || sx + r >= W || sy + r >= H) continue;
+      const st = patchStats(sx, sy, r);
+      const colorDist =
+        Math.abs(st.r - target.r) + Math.abs(st.g - target.g) + Math.abs(st.b - target.b);
+      // 색이 너무 다른 후보(다른 재질)는 강하게 배제
+      const score = st.variance * 0.6 + colorDist * 14;
+      if (score < bestScore) {
+        bestScore = score;
+        best = [sx, sy];
+      }
     }
   }
   if (!best) return;
@@ -471,78 +549,109 @@ function fitCanvasToImage(imgW, imgH) {
 }
 
 function renderPreview() {
-  if (showingOriginal) {
-    const saved = { ...engine.params };
-    const savedDisp = engine.hasDisplacement;
-    const savedMask = engine.hasFaceMask;
-    engine.setParams({
-      slim: 0,
-      waistSlim: 0,
-      legSlim: 0,
-      legStretch: 0,
-      skinSmooth: 0,
-      skinBrighten: 0,
-      brightness: 0,
-      contrast: 0,
-      saturation: 0,
-      temperature: 0,
-      tint: 0,
-      fade: 0,
-      vignette: 0,
-      grain: 0,
-      sharpen: 0,
-    });
-    engine.hasDisplacement = false;
-    engine.hasFaceMask = false;
-    engine.render();
-    engine.params = saved;
-    engine.hasDisplacement = savedDisp;
-    engine.hasFaceMask = savedMask;
-  } else {
-    engine.render();
-  }
+  engine.render();
+}
+
+// 필터: 텍스트 칩 + 강도 슬라이더(다른 탭과 통일). 강도는 프리셋 값에 비율을 곱해 적용.
+let filterIntensity = 1;
+
+function highlightFilterChip() {
+  document
+    .querySelectorAll('#filterChips .param-chip')
+    .forEach((el) => el.classList.toggle('active', el.dataset.id === activeFilterId));
+}
+
+function applyActiveFilter() {
+  const preset = getFilterPreset(activeFilterId);
+  const scaled = { ...DEFAULT_ADJUST };
+  for (const k in preset.params) scaled[k] = preset.params[k] * filterIntensity;
+  engine.setParams(scaled);
+  renderPreview();
+  syncAdjustSlidersUI();
 }
 
 function selectFilter(id) {
   activeFilterId = id;
-  const preset = getFilterPreset(id);
-  engine.setParams(preset.params);
-  renderPreview();
-  syncAdjustSlidersUI();
-  document.querySelectorAll('.filter-thumb').forEach((el) => {
-    el.classList.toggle('active', el.dataset.id === id);
-  });
+  filterIntensity = 1; // 필터 고르면 100%에서 시작, 슬라이더로 다이얼 다운
+  const strengthInput = document.getElementById('slider-filterStrength');
+  if (strengthInput) strengthInput.value = 1;
+  const strengthVal = document.getElementById('val-filterStrength');
+  if (strengthVal) strengthVal.textContent = 100;
+  const row = document.getElementById('filterStrengthRow');
+  if (row) row.style.display = id === 'original' ? 'none' : 'block';
+  highlightFilterChip();
+  highlightLookChip('');
+  applyActiveFilter();
 }
 
-function buildFilterThumbs() {
-  const row = document.getElementById('filterRow');
-  row.innerHTML = FILTER_PRESETS.map(
-    (f) => `
-    <button class="filter-thumb ${f.id === activeFilterId ? 'active' : ''}" data-id="${f.id}">
-      <span class="thumb-img"><img id="thumb-${f.id}" /></span>
-      <span>${f.name}</span>
-    </button>
-  `
+function buildFilterChips() {
+  const chips = document.getElementById('filterChips');
+  chips.innerHTML = FILTER_PRESETS.map(
+    (f) => `<button class="param-chip" data-id="${f.id}">${f.name}</button>`
   ).join('');
-  row.querySelectorAll('.filter-thumb').forEach((btn) => {
-    btn.addEventListener('click', () => selectFilter(btn.dataset.id));
+  chips.querySelectorAll('.param-chip').forEach((c) => {
+    c.addEventListener('click', () => selectFilter(c.dataset.id));
+  });
+  const strength = document.getElementById('slider-filterStrength');
+  strength.addEventListener('input', () => {
+    filterIntensity = parseFloat(strength.value);
+    document.getElementById('val-filterStrength').textContent = Math.round(filterIntensity * 100);
+    applyActiveFilter();
+  });
+
+  // 원탭 룩
+  const lookChips = document.getElementById('lookChips');
+  lookChips.innerHTML = LOOK_PRESETS.map(
+    (l) => `<button class="param-chip" data-look="${l.id}">${l.name}</button>`
+  ).join('');
+  lookChips.querySelectorAll('.param-chip').forEach((c) => {
+    c.addEventListener('click', () => applyLook(c.dataset.look));
   });
 }
 
-function renderThumbnails() {
-  if (!thumbEngine) {
-    const thumbCanvas = document.createElement('canvas');
-    thumbCanvas.width = 64;
-    thumbCanvas.height = 64;
-    thumbEngine = new GlowEngine(thumbCanvas);
-  }
-  thumbEngine.loadImage(sourceImage);
-  FILTER_PRESETS.forEach((f) => {
-    thumbEngine.setParams({ ...DEFAULT_ADJUST, ...f.params, slim: 0, legStretch: 0, skinSmooth: 0 });
-    thumbEngine.render();
-    const img = document.getElementById(`thumb-${f.id}`);
-    if (img) img.src = thumbEngine.canvas.toDataURL('image/jpeg', 0.7);
+function highlightLookChip(id) {
+  document
+    .querySelectorAll('#lookChips .param-chip')
+    .forEach((el) => el.classList.toggle('active', el.dataset.look === id));
+}
+
+// 룩 적용: 조정(색) + 피부/부위 번들. 지오메트리(워프)는 유지.
+function applyLook(id) {
+  const look = LOOK_PRESETS.find((l) => l.id === id);
+  if (!look || !sourceImage) return;
+  activeFilterId = 'original';
+  filterIntensity = 1;
+  highlightFilterChip();
+  const fRow = document.getElementById('filterStrengthRow');
+  if (fRow) fRow.style.display = 'none';
+  highlightLookChip(id);
+
+  const sk = look.skin || {};
+  const hasMask = engine.hasFaceMask;
+  // 피부보정은 작은 얼굴에서 과하지 않게
+  let smooth = hasMask ? (sk.skinSmooth || 0) : 0;
+  if (hasMask && detectedFaceSize <= 0.3) smooth = Math.min(smooth, 0.35);
+  faceParams.skinSmooth = smooth;
+  faceParams.skinBrighten = hasMask ? (sk.skinBrighten || 0) : 0;
+  faceParams.teeth = hasMask ? (sk.teeth || 0) : 0;
+  faceParams.darkCircle = hasMask ? (sk.darkCircle || 0) : 0;
+  faceParams.eyeBright = hasMask ? (sk.eyeBright || 0) : 0;
+  faceParams.lipTint = hasMask ? (sk.lipTint || 0) : 0;
+
+  engine.setParams({
+    ...DEFAULT_ADJUST,
+    ...look.adjust,
+    skinSmooth: faceParams.skinSmooth,
+    skinBrighten: faceParams.skinBrighten,
+    teeth: faceParams.teeth,
+    darkCircle: faceParams.darkCircle,
+    eyeBright: faceParams.eyeBright,
+    lipTint: faceParams.lipTint,
   });
+  syncAdjustSlidersUI();
+  syncFaceSlidersUI();
+  renderPreview();
+  showToast(`${look.name} 룩 적용`);
 }
 
 const DEFAULT_ADJUST = {
@@ -558,14 +667,15 @@ const DEFAULT_ADJUST = {
 };
 
 function buildAdjustSliders() {
-  adjustGroup = buildParamGroup(
+  adjustGroup = buildControlGroup(
     document.getElementById('panelAdjust'),
     ADJUST_SLIDERS,
     (k) => engine.params[k] ?? 0,
     (k, v) => {
       engine.setParams({ [k]: v });
       renderPreview();
-    }
+    },
+    []
   );
 }
 
@@ -580,6 +690,7 @@ function switchTab(tab) {
     document.getElementById(`panel${t[0].toUpperCase()}${t.slice(1)}`).style.display = t === tab ? 'block' : 'none';
   });
   updateLegGuide();
+  hideBrushRing();
 }
 
 document.getElementById('editorTabs').addEventListener('click', (e) => {
@@ -601,38 +712,35 @@ function onImageLoaded(img) {
   editCanvas = prepareEditCanvas(img);
   editCtx = editCanvas.getContext('2d', { willReadFrequently: true });
   originalEditData = editCtx.getImageData(0, 0, editCanvas.width, editCanvas.height);
-  healUndo.length = 0;
   healOn = false;
-  document.getElementById('healToggle').classList.remove('active');
-  document.getElementById('healControls').style.display = 'none';
-  updateHealUndoBtn();
+  history.length = 0;
+  updateUndoUI();
+  compareOn = false;
+  compareBtn.classList.remove('holding');
+  compareDivider.style.display = 'none';
+  engine.setParams({ splitX: -1 });
   sourceImage = editCanvas;
   engine.loadImage(editCanvas);
   showEditorUI();
   fitCanvasToImage(srcW(editCanvas), srcH(editCanvas));
   activeFilterId = 'original';
   faceLandmarksData = null;
-  faceParams = { skinSmooth: 0, skinBrighten: 0, faceShrink: 0, jawSlim: 0, eyeEnlarge: 0 };
+  faceParams = { ...FACE_PARAM_ZERO };
   bodyField = createDisplacementField();
   engine.setFaceMask(null);
+  engine.setPartsMask(null);
   engine.setDisplacement(null);
   engine.setPersonMask(null);
   personMaskCanvas = null;
   bgLockOn = false;
-  document.getElementById('bgLockToggle').classList.remove('active');
-  document.getElementById('bgLockStatus').textContent = '';
+  const bgToggle = document.getElementById('bgLockToggle');
+  bgToggle.classList.remove('active');
+  bgToggle.textContent = '배경 고정 켜기';
   legLine = 0.55;
-  engine.setParams({ ...DEFAULT_ADJUST, slim: 0, waistSlim: 0, legSlim: 0, legStretch: 0, legLine: 0.55, skinSmooth: 0, skinBrighten: 0 });
-  syncFaceSlidersUI();
-  syncBodySlidersUI();
-  brushMode = '';
-  lastBrushPoint = null;
-  undoStack.length = 0;
-  updateUndoBtn();
-  document.querySelectorAll('#brushChips .chip').forEach((c) => c.classList.remove('active'));
-  document.getElementById('brushSizeRow').style.display = 'none';
-  buildFilterThumbs();
-  renderThumbnails();
+  detectedFaceSize = 0;
+  engine.setParams({ ...DEFAULT_ADJUST, ...FACE_PARAM_ZERO, slim: 0, waistSlim: 0, legSlim: 0, legStretch: 0, legLine: 0.55, skinBlurScale: 1 });
+  if (faceGroup) faceGroup.reset();
+  if (bodyGroup) bodyGroup.reset();
   selectFilter('original');
   updateLegGuide();
   detectFacesAndSetup(sourceImage);
@@ -662,18 +770,6 @@ document.getElementById('pickBtn').addEventListener('click', () => document.getE
 document.getElementById('newPhotoBtn').addEventListener('click', () => document.getElementById('fileInput').click());
 document.getElementById('fileInput').addEventListener('change', (e) => loadFile(e.target.files[0]));
 
-function brushActive() {
-  return currentTab === 'body' && brushMode;
-}
-
-function endBrushStroke() {
-  if (brushStroking) {
-    brushStroking = false;
-    lastBrushPoint = null;
-  }
-  hideBrushRing();
-}
-
 function startPinch() {
   const pts = [...activePointers.values()];
   const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
@@ -684,24 +780,17 @@ function startPinch() {
 canvas.addEventListener('pointerdown', (e) => {
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (activePointers.size === 2) {
-    endBrushStroke();
+    healStroking = false;
+    hideBrushRing();
     startPinch();
   } else if (activePointers.size === 1) {
     if (healActive()) {
+      // 잡티는 탭으로만 적용(드래그로 문질러지는 사고 방지) - 실제 힐링은 pointerup에서.
       gesture = 'heal';
       healStroking = true;
-      pushHealUndo();
-      const uv = canvasPointToUv(e);
-      healAt(uv);
-      lastHealPt = uv;
+      healStart = { x: e.clientX, y: e.clientY };
+      healMoved = false;
       updateHealRing(e.clientX, e.clientY);
-    } else if (brushActive()) {
-      gesture = 'brush';
-      brushStroking = true;
-      lastBrushPoint = null;
-      pushUndoSnapshot();
-      paintBrush(canvasPointToUv(e));
-      updateBrushRing(e.clientX, e.clientY);
     } else if (zoom > 1.01) {
       gesture = 'pan';
       panPrev = { x: e.clientX, y: e.clientY };
@@ -742,16 +831,17 @@ window.addEventListener('pointermove', (e) => {
     clampPan();
     applyTransform();
     pinchPrev = { dist, mx, my };
-  } else if (gesture === 'brush') {
-    paintBrush(canvasPointToUv(e));
-    updateBrushRing(e.clientX, e.clientY);
   } else if (gesture === 'heal') {
-    const uv = canvasPointToUv(e);
-    const dispW = Math.max(1, cssW * zoom);
-    const stepUv = (healSizeVal / dispW) * 0.8;
-    if (!lastHealPt || Math.hypot(uv[0] - lastHealPt[0], uv[1] - lastHealPt[1]) > stepUv) {
-      healAt(uv);
-      lastHealPt = uv;
+    if (healStart && Math.hypot(e.clientX - healStart.x, e.clientY - healStart.y) > 12) {
+      healMoved = true;
+      if (zoom > 1.01) {
+        // 확대 상태에서 드래그는 화면 이동으로 전환
+        gesture = 'pan';
+        healStroking = false;
+        hideBrushRing();
+        panPrev = { x: e.clientX, y: e.clientY };
+        return;
+      }
     }
     updateHealRing(e.clientX, e.clientY);
   } else if (gesture === 'pan') {
@@ -771,12 +861,14 @@ window.addEventListener('pointermove', (e) => {
     if (!activePointers.has(e.pointerId)) return;
     activePointers.delete(e.pointerId);
     if (activePointers.size === 0) {
-      endBrushStroke();
-      if (healStroking) {
-        healStroking = false;
-        lastHealPt = null;
-        hideBrushRing();
+      // 잡티: 탭(거의 안 움직임)으로 끝났을 때만 적용
+      if (gesture === 'heal' && healStroking && !healMoved) {
+        pushHealUndo();
+        healAt(canvasPointToUv(e));
       }
+      healStroking = false;
+      hideBrushRing();
+      healStart = null;
       gesture = null;
       pinchPrev = null;
     } else if (activePointers.size === 1) {
@@ -792,23 +884,80 @@ window.addEventListener('pointermove', (e) => {
   })
 );
 
-// 원본 비교 - 버튼을 누르고 있는 동안만 원본 표시
+// 잡티 커서 미리보기 - 마우스를 올리기만 해도 브러시 원이 따라다닌다.
+canvas.addEventListener('pointermove', (e) => {
+  if (healStroking) return; // 드래그 중엔 위 window 핸들러가 처리
+  if (healActive()) updateHealRing(e.clientX, e.clientY);
+  else hideBrushRing();
+});
+canvas.addEventListener('pointerleave', () => {
+  if (!healStroking) hideBrushRing();
+});
+
+// 데스크톱: 마우스 휠로 줌(커서 기준). 폰은 두 손가락 핀치.
+canvas.addEventListener(
+  'wheel',
+  (e) => {
+    if (!sourceImage) return;
+    e.preventDefault();
+    const wrapRect = wrapEl.getBoundingClientRect();
+    const fsx = e.clientX - wrapRect.left;
+    const fsy = e.clientY - wrapRect.top;
+    const zoom2 = clamp(zoom * (e.deltaY < 0 ? 1.12 : 1 / 1.12), MIN_ZOOM, MAX_ZOOM);
+    const lx = (fsx - panX) / zoom;
+    const ly = (fsy - panY) / zoom;
+    panX = fsx - zoom2 * lx;
+    panY = fsy - zoom2 * ly;
+    zoom = zoom2;
+    clampPan();
+    applyTransform();
+  },
+  { passive: false }
+);
+
+// before/after 분할 비교 - 버튼 탭으로 켜고, 가운데 손잡이를 좌우로 끌어 비교
 const compareBtn = document.getElementById('compareBtn');
-function startCompare(e) {
+const compareDivider = document.getElementById('compareDivider');
+let compareFrac = 0.5;
+let compareDragging = false;
+
+function positionCompareDivider() {
+  const rect = canvas.getBoundingClientRect();
+  const wrapRect = wrapEl.getBoundingClientRect();
+  const x = rect.left - wrapRect.left + compareFrac * rect.width;
+  compareDivider.style.left = `${x}px`;
+}
+
+function setCompare(on) {
+  compareOn = on;
+  compareBtn.classList.toggle('holding', on);
+  compareDivider.style.display = on ? 'block' : 'none';
+  engine.setParams({ splitX: on ? compareFrac : -1 });
+  if (on) positionCompareDivider();
+  renderPreview();
+}
+
+compareBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setCompare(!compareOn);
+});
+
+compareDivider.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   e.stopPropagation();
-  showingOriginal = true;
-  compareBtn.classList.add('holding');
+  compareDragging = true;
+});
+window.addEventListener('pointermove', (e) => {
+  if (!compareDragging) return;
+  const rect = canvas.getBoundingClientRect();
+  compareFrac = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+  engine.setParams({ splitX: compareFrac });
+  positionCompareDivider();
   renderPreview();
-}
-function endCompare() {
-  if (!showingOriginal) return;
-  showingOriginal = false;
-  compareBtn.classList.remove('holding');
-  renderPreview();
-}
-compareBtn.addEventListener('pointerdown', startCompare);
-['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => compareBtn.addEventListener(ev, endCompare));
+});
+window.addEventListener('pointerup', () => {
+  compareDragging = false;
+});
 
 // 다리 시작선 드래그
 const legHandle = document.getElementById('legHandle');
@@ -870,29 +1019,50 @@ function computeAutoAdjust(img) {
   const avg = (avgR + avgG + avgB) / 3;
   const avgChroma = sumChroma / n;
 
-  // 밝기: 평균을 0.52로 부드럽게 끌어옴
-  const brightness = clamp((0.52 - meanL) * 0.55, -0.14, 0.14);
-  // 대비: 톤 범위가 좁을수록(뿌연 사진) 더 보강
-  const contrast = clamp((0.92 - spread) * 0.7, 0, 0.32);
-  // 화이트밸런스(그레이월드): 색편향을 부분적으로만 완화(자연스러움 우선)
-  // dR=avg-avgR, dB=avg-avgB. 따뜻하면(R과다) 시원하게, 차가우면 따뜻하게.
-  const temperature = clamp(((avg - avgR) - (avg - avgB)) / 0.24 * 0.6, -0.16, 0.16);
-  const tint = clamp((avg - avgG) / 0.1 * 0.4, -0.1, 0.1);
-  // 채도: 칙칙할수록 더, 이미 화사하면 덜
-  const saturation = clamp(0.2 - avgChroma * 0.35, 0, 0.14);
-
-  return { ...DEFAULT_ADJUST, brightness, contrast, temperature, tint, saturation, sharpen: 0.12 };
+  // === 부드러운 톤 보정만 반환(과교정·색튐 금지). 감성 베이스는 인물일 때만 autoEnhance에서 추가. ===
+  return {
+    brightness: clamp((0.54 - meanL) * 0.4, -0.1, 0.12),
+    contrast: clamp((0.9 - spread) * 0.35, -0.04, 0.14),
+    temperature: clamp(((avg - avgR) - (avg - avgB)) / 0.24 * 0.22, -0.07, 0.07),
+    tint: clamp((avg - avgG) / 0.1 * 0.18, -0.05, 0.05),
+    saturation: clamp(0.12 - avgChroma * 0.18, 0, 0.08),
+  };
 }
 
 function autoEnhance() {
   if (!sourceImage) return;
-  const p = computeAutoAdjust(sourceImage);
+  const tone = computeAutoAdjust(sourceImage);
+  const hasFace = engine.hasFaceMask;
+
+  const p = { ...DEFAULT_ADJUST, ...tone, sharpen: 0.12 };
+  if (hasFace) {
+    // 인물: 감성 글로우(따뜻·페이드·비네트) + 피부 매끈·톤업
+    p.temperature = clamp(tone.temperature + 0.05, -0.1, 0.16);
+    p.saturation = clamp(tone.saturation + 0.03, 0, 0.14);
+    p.fade = 0.12;
+    p.vignette = 0.08;
+    p.grain = 0.04;
+    faceParams.skinSmooth = detectedFaceSize > 0.35 ? 0.55 : 0.22;
+    faceParams.skinBrighten = 0.22;
+    engine.setParams({ skinSmooth: faceParams.skinSmooth, skinBrighten: faceParams.skinBrighten });
+  } else {
+    // 풍경/전신: 은은한 보정만(하늘·톤 유지, 뿌옇게 안 함)
+    p.saturation = clamp(tone.saturation + 0.05, 0, 0.14);
+    p.vignette = 0.04;
+  }
+
   activeFilterId = 'original';
-  document.querySelectorAll('.filter-thumb').forEach((el) => el.classList.toggle('active', el.dataset.id === 'original'));
+  filterIntensity = 1;
+  const fRow = document.getElementById('filterStrengthRow');
+  if (fRow) fRow.style.display = 'none';
+  highlightFilterChip();
+  highlightLookChip('');
   engine.setParams(p);
+
   syncAdjustSlidersUI();
+  syncFaceSlidersUI();
   renderPreview();
-  showToast('자동보정을 적용했어요');
+  showToast(hasFace ? '자동보정 - 피부·톤·감성 적용' : '자동보정 - 톤·생기 보정 (얼굴 미인식)');
 }
 
 document.getElementById('autoBtn').addEventListener('click', autoEnhance);
@@ -906,15 +1076,16 @@ document.getElementById('bgLockToggle').addEventListener('click', async () => {
   if (!sourceImage) return;
   bgLockOn = !bgLockOn;
   toggle.classList.toggle('active', bgLockOn);
+  toggle.textContent = bgLockOn ? '배경 고정 끄기' : '배경 고정 켜기';
   if (!bgLockOn) {
     engine.setPersonMask(null);
-    status.textContent = '';
+    status.textContent = '인물만 보정하고 배경(물·산)은 안 휘게 둬요';
     renderPreview();
     return;
   }
   if (personMaskCanvas) {
     engine.setPersonMask(personMaskCanvas);
-    status.textContent = '';
+    status.textContent = '배경 고정 켜짐';
     renderPreview();
     return;
   }
@@ -926,43 +1097,32 @@ document.getElementById('bgLockToggle').addEventListener('click', async () => {
     if (mask) {
       personMaskCanvas = mask;
       engine.setPersonMask(mask);
-      status.textContent = '';
+      status.textContent = '배경 고정 켜짐';
     } else {
       status.textContent = '인물을 찾지 못했어요';
       bgLockOn = false;
       toggle.classList.remove('active');
+      toggle.textContent = '배경 고정 켜기';
     }
     renderPreview();
   } catch (err) {
     status.textContent = '배경 고정을 쓸 수 없어요';
     bgLockOn = false;
     toggle.classList.remove('active');
+    toggle.textContent = '배경 고정 켜기';
     console.error(err);
   }
 });
 
-// 잡티 제거 UI
-document.getElementById('healToggle').addEventListener('click', () => {
-  healOn = !healOn;
-  document.getElementById('healToggle').classList.toggle('active', healOn);
-  document.getElementById('healControls').style.display = healOn ? 'block' : 'none';
-  if (!healOn) hideBrushRing();
-});
-
+// 잡티 제거 - 브러시 크기 슬라이더 (켜기/끄기는 얼굴 탭의 "잡티" 칩)
 const healSizeSlider = document.getElementById('slider-healSize');
 healSizeSlider.addEventListener('input', () => {
   healSizeVal = parseFloat(healSizeSlider.value);
   document.getElementById('val-healSize').textContent = healSizeVal;
 });
 
-document.getElementById('healUndoBtn').addEventListener('click', () => {
-  const snap = healUndo.pop();
-  if (!snap) return;
-  editCtx.putImageData(snap, 0, 0);
-  engine.loadImage(editCanvas);
-  renderPreview();
-  updateHealUndoBtn();
-});
+// 되돌리기(통합) - 브러시·잡티 작업을 시간순으로 취소
+document.getElementById('undoBtn').addEventListener('click', globalUndo);
 
 // 초기화 - 편집만 리셋(사진·뷰 유지)
 document.getElementById('resetBtn').addEventListener('click', () => {
@@ -971,31 +1131,37 @@ document.getElementById('resetBtn').addEventListener('click', () => {
   if (originalEditData && editCtx) {
     editCtx.putImageData(originalEditData, 0, 0);
     engine.loadImage(editCanvas);
-    healUndo.length = 0;
-    updateHealUndoBtn();
   }
-  faceParams.jawSlim = 0;
-  faceParams.eyeEnlarge = 0;
-  faceParams.faceShrink = 0;
-  faceParams.skinSmooth = engine.hasFaceMask ? 0.4 : 0;
-  faceParams.skinBrighten = 0;
+  history.length = 0;
+  updateUndoUI();
+  // 얼굴 파라미터: 얼굴 있으면 기본 피부보정만(얼굴 크기 반영), 나머지 0
+  faceParams = { ...FACE_PARAM_ZERO };
+  faceParams.skinSmooth = engine.hasFaceMask ? (detectedFaceSize > 0.35 ? 0.4 : 0.2) : 0;
   bodyField = createDisplacementField();
-  undoStack.length = 0;
-  updateUndoBtn();
   legLine = 0.55;
+  // 배경 고정 끄기
+  bgLockOn = false;
+  engine.setPersonMask(null);
+  const bgToggle = document.getElementById('bgLockToggle');
+  bgToggle.classList.remove('active');
+  bgToggle.textContent = '배경 고정 켜기';
+  document.getElementById('bgLockStatus').textContent = '인물만 보정하고 배경(물·산)은 안 휘게 둬요';
+  const skinBlurScale = engine.hasFaceMask ? clamp(detectedFaceSize / 0.7, 0.12, 1) : 1;
   engine.setParams({
     ...DEFAULT_ADJUST,
+    ...FACE_PARAM_ZERO,
     slim: 0,
     waistSlim: 0,
     legSlim: 0,
     legStretch: 0,
     legLine: 0.55,
     skinSmooth: faceParams.skinSmooth,
-    skinBrighten: 0,
+    skinBlurScale,
   });
+  // 도구 선택 해제(잡티/배경고정 → 첫 슬라이더로)
+  if (faceGroup) faceGroup.reset();
+  if (bodyGroup) bodyGroup.reset();
   syncAdjustSlidersUI();
-  syncFaceSlidersUI();
-  syncBodySlidersUI();
   recomputeDisplacement();
   selectFilter('original');
   updateLegGuide();
@@ -1052,6 +1218,247 @@ document.getElementById('logoutBtn').addEventListener('click', async () => {
   window.location.href = '/login.html';
 });
 
+// ===== 자르기 / 회전 / 수평 보정 =====
+let cropMode = false;
+let crop90 = 0; // 90° 회전 횟수
+let cropStraighten = 0; // 수평보정 각도(도)
+let cropAspect = null; // null=자유, 아니면 width/height
+let cropRect = { x: 0, y: 0, w: 0, h: 0 }; // 프리뷰 캔버스 px
+let cropDispW = 0;
+let cropDispH = 0;
+let flatCanvas = null;
+let cropDrag = null;
+
+// 90*k 정회전 + 수평보정 θ(커버 스케일로 검은 모서리 방지). 결과 캔버스는 90회전 기준 크기.
+function rotateAndCover(src, k, thetaDeg) {
+  let base = src;
+  const kk = ((k % 4) + 4) % 4;
+  if (kk !== 0) {
+    const swap = kk % 2 === 1;
+    const bw = swap ? src.height : src.width;
+    const bh = swap ? src.width : src.height;
+    const c = document.createElement('canvas');
+    c.width = bw;
+    c.height = bh;
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.translate(bw / 2, bh / 2);
+    ctx.rotate((kk * Math.PI) / 2);
+    ctx.drawImage(src, -src.width / 2, -src.height / 2);
+    base = c;
+  }
+  if (Math.abs(thetaDeg) < 0.01) return base;
+  const rad = (thetaDeg * Math.PI) / 180;
+  const W = base.width;
+  const H = base.height;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const s = cos + Math.max(H / W, W / H) * sin; // 커버 스케일
+  const out = document.createElement('canvas');
+  out.width = W;
+  out.height = H;
+  const ctx = out.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.translate(W / 2, H / 2);
+  ctx.rotate(rad);
+  ctx.scale(s, s);
+  ctx.drawImage(base, -W / 2, -H / 2);
+  return out;
+}
+
+function resetCropRect() {
+  if (cropAspect == null) {
+    cropRect = { x: 0, y: 0, w: cropDispW, h: cropDispH };
+  } else {
+    let w = cropDispW;
+    let h = w / cropAspect;
+    if (h > cropDispH) {
+      h = cropDispH;
+      w = h * cropAspect;
+    }
+    cropRect = { x: (cropDispW - w) / 2, y: (cropDispH - h) / 2, w, h };
+  }
+}
+
+function clampCropRect() {
+  let { x, y, w, h } = cropRect;
+  w = Math.min(w, cropDispW);
+  h = Math.min(h, cropDispH);
+  x = clamp(x, 0, cropDispW - w);
+  y = clamp(y, 0, cropDispH - h);
+  cropRect = { x, y, w, h };
+}
+
+function layoutCropRect() {
+  const r = document.getElementById('cropRect');
+  r.style.left = `${cropRect.x}px`;
+  r.style.top = `${cropRect.y}px`;
+  r.style.width = `${cropRect.w}px`;
+  r.style.height = `${cropRect.h}px`;
+}
+
+function renderCropPreview(resetRect) {
+  const rotated = rotateAndCover(flatCanvas, crop90, cropStraighten);
+  const stage = document.getElementById('cropStage');
+  const pad = 44;
+  const availW = Math.max(50, stage.clientWidth - pad);
+  const availH = Math.max(50, stage.clientHeight - pad);
+  const scale = Math.min(availW / rotated.width, availH / rotated.height, 1);
+  const dw = Math.max(1, Math.round(rotated.width * scale));
+  const dh = Math.max(1, Math.round(rotated.height * scale));
+  const cc = document.getElementById('cropCanvas');
+  cc.width = dw;
+  cc.height = dh;
+  cc.getContext('2d').drawImage(rotated, 0, 0, dw, dh);
+  cropDispW = dw;
+  cropDispH = dh;
+  if (resetRect) resetCropRect();
+  else clampCropRect();
+  layoutCropRect();
+}
+
+function enterCrop() {
+  if (!sourceImage || cropMode) return;
+  cropMode = true;
+  crop90 = 0;
+  cropStraighten = 0;
+  cropAspect = null;
+  // 비교 분할 꺼서 스냅샷에 안 섞이게
+  if (compareOn) {
+    compareOn = false;
+    compareBtn.classList.remove('holding');
+    compareDivider.style.display = 'none';
+    engine.setParams({ splitX: -1 });
+  }
+  engine.render();
+  flatCanvas = document.createElement('canvas');
+  flatCanvas.width = engine.canvas.width;
+  flatCanvas.height = engine.canvas.height;
+  flatCanvas.getContext('2d').drawImage(engine.canvas, 0, 0);
+  document.getElementById('cropOverlay').style.display = 'flex';
+  document.querySelectorAll('#cropAspects .chip').forEach((c, i) => c.classList.toggle('active', i === 0));
+  document.getElementById('slider-straighten').value = 0;
+  document.getElementById('val-straighten').textContent = '0°';
+  requestAnimationFrame(() => renderCropPreview(true));
+}
+
+function exitCrop() {
+  cropMode = false;
+  document.getElementById('cropOverlay').style.display = 'none';
+  flatCanvas = null;
+}
+
+function commitNewSource(newCanvas) {
+  editCanvas = newCanvas;
+  editCtx = editCanvas.getContext('2d', { willReadFrequently: true });
+  originalEditData = editCtx.getImageData(0, 0, editCanvas.width, editCanvas.height);
+  history.length = 0;
+  updateUndoUI();
+  sourceImage = editCanvas;
+  engine.loadImage(editCanvas);
+  fitCanvasToImage(srcW(editCanvas), srcH(editCanvas));
+  // 지오메트리는 리셋(랜드마크·좌표 바뀜), 색보정(필터·조정)은 유지
+  faceLandmarksData = null;
+  faceParams.faceShrink = 0;
+  faceParams.jawSlim = 0;
+  faceParams.eyeEnlarge = 0;
+  faceParams.teeth = 0;
+  faceParams.darkCircle = 0;
+  faceParams.eyeBright = 0;
+  faceParams.lipTint = 0;
+  bodyField = createDisplacementField();
+  detectedFaceSize = 0;
+  engine.setFaceMask(null);
+  engine.setPartsMask(null);
+  engine.setParams({ teeth: 0, darkCircle: 0, eyeBright: 0, lipTint: 0 });
+  engine.setDisplacement(null);
+  engine.setPersonMask(null);
+  personMaskCanvas = null;
+  bgLockOn = false;
+  const bgToggle = document.getElementById('bgLockToggle');
+  bgToggle.classList.remove('active');
+  bgToggle.textContent = '배경 고정 켜기';
+  engine.setParams({ slim: 0, waistSlim: 0, legSlim: 0, legStretch: 0 });
+  syncFaceSlidersUI();
+  syncBodySlidersUI();
+  recomputeDisplacement();
+  renderPreview();
+  detectFacesAndSetup(sourceImage);
+}
+
+function applyCrop() {
+  const rotated = rotateAndCover(editCanvas, crop90, cropStraighten);
+  const fx = cropRect.x / cropDispW;
+  const fy = cropRect.y / cropDispH;
+  const fw = cropRect.w / cropDispW;
+  const fh = cropRect.h / cropDispH;
+  const sx = Math.round(fx * rotated.width);
+  const sy = Math.round(fy * rotated.height);
+  const sw = Math.max(1, Math.round(fw * rotated.width));
+  const sh = Math.max(1, Math.round(fh * rotated.height));
+  const out = document.createElement('canvas');
+  out.width = sw;
+  out.height = sh;
+  out.getContext('2d', { willReadFrequently: true }).drawImage(rotated, sx, sy, sw, sh, 0, 0, sw, sh);
+  exitCrop();
+  commitNewSource(out);
+  showToast('잘랐어요');
+}
+
+document.getElementById('cropBtn').addEventListener('click', enterCrop);
+document.getElementById('cropCancel').addEventListener('click', exitCrop);
+document.getElementById('cropApply').addEventListener('click', applyCrop);
+document.getElementById('cropRotate90').addEventListener('click', () => {
+  crop90 = (crop90 + 1) % 4;
+  renderCropPreview(true);
+});
+document.getElementById('slider-straighten').addEventListener('input', (e) => {
+  cropStraighten = parseFloat(e.target.value);
+  document.getElementById('val-straighten').textContent = `${cropStraighten}°`;
+  renderCropPreview(false);
+});
+document.getElementById('cropAspects').addEventListener('click', (e) => {
+  const btn = e.target.closest('.chip');
+  if (!btn) return;
+  document.querySelectorAll('#cropAspects .chip').forEach((c) => c.classList.toggle('active', c === btn));
+  cropAspect = btn.dataset.ar === 'free' ? null : parseFloat(btn.dataset.ar);
+  renderCropPreview(true);
+});
+
+document.getElementById('cropRect').addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  const h = e.target.dataset.h;
+  cropDrag = { mode: h || 'move', sx: e.clientX, sy: e.clientY, r: { ...cropRect } };
+});
+window.addEventListener('pointermove', (e) => {
+  if (!cropDrag) return;
+  const dx = e.clientX - cropDrag.sx;
+  const dy = e.clientY - cropDrag.sy;
+  const r0 = cropDrag.r;
+  const mode = cropDrag.mode;
+  if (mode === 'move') {
+    cropRect = { x: r0.x + dx, y: r0.y + dy, w: r0.w, h: r0.h };
+  } else {
+    const anchorX = mode.includes('l') ? r0.x + r0.w : r0.x;
+    const anchorY = mode.includes('t') ? r0.y + r0.h : r0.y;
+    const curX = (mode.includes('l') ? r0.x : r0.x + r0.w) + dx;
+    const curY = (mode.includes('t') ? r0.y : r0.y + r0.h) + dy;
+    let nw = Math.max(44, Math.abs(curX - anchorX));
+    let nh = Math.max(44, Math.abs(curY - anchorY));
+    if (cropAspect) nh = nw / cropAspect;
+    const nx = mode.includes('l') ? anchorX - nw : anchorX;
+    const ny = mode.includes('t') ? anchorY - nh : anchorY;
+    cropRect = { x: nx, y: ny, w: nw, h: nh };
+  }
+  clampCropRect();
+  layoutCropRect();
+});
+window.addEventListener('pointerup', () => {
+  cropDrag = null;
+});
+
+buildFilterChips();
 buildAdjustSliders();
 buildFaceSliders();
 buildBodySliders();

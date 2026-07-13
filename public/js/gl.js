@@ -18,11 +18,17 @@ uniform sampler2D uSource;
 uniform sampler2D uDisplacement;
 uniform sampler2D uFaceMask;
 uniform sampler2D uPersonMask;
+uniform sampler2D uPartsMask; // R=치아 G=입술 B=눈 A=다크서클
 uniform vec2 uBlurStep;
 
 uniform float uHasDisplacement;
 uniform float uHasFaceMask;
 uniform float uHasPersonMask;
+uniform float uHasPartsMask;
+uniform float uTeeth;
+uniform float uLipTint;
+uniform float uEyeBright;
+uniform float uDarkCircle;
 
 uniform float uSlim;
 uniform float uLegSlim;
@@ -31,6 +37,7 @@ uniform float uLegStretch;
 uniform float uLegLine;
 uniform float uSkinSmooth;
 uniform float uSkinBrighten;
+uniform float uSkinBlurScale;
 
 uniform float uBrightness;
 uniform float uContrast;
@@ -42,6 +49,7 @@ uniform float uVignette;
 uniform float uGrain;
 uniform float uSharpen;
 uniform float uGrainSeed;
+uniform float uSplit; // -1=끔, 0~1=이 x 왼쪽은 원본(before)
 
 // step은 이미지 비율 기준(uBlurStep)이라 프리뷰(저해상)와 저장본(고해상)에서
 // 같은 비율만큼 블러돼 결과가 일치한다(WYSIWYG).
@@ -90,7 +98,7 @@ void main() {
     uv += disp;
   }
 
-  if (uLegStretch > 0.0 && uv.y > uLegLine) {
+  if (uLegStretch != 0.0 && uv.y > uLegLine) {
     float t = (uv.y - uLegLine) / (1.0 - uLegLine);
     float stretched = t / (1.0 + uLegStretch * 0.5);
     uv.y = uLegLine + stretched * (1.0 - uLegLine);
@@ -103,7 +111,7 @@ void main() {
     float maskVal = texture2D(uFaceMask, uv).r;
     if (maskVal > 0.01) {
       if (uSkinSmooth > 0.0) {
-        vec3 blurred = sampleBlur(uSource, uv, uBlurStep);
+        vec3 blurred = sampleBlur(uSource, uv, uBlurStep * uSkinBlurScale);
         color = mix(color, blurred, uSkinSmooth * maskVal);
       }
       if (uSkinBrighten != 0.0) {
@@ -112,9 +120,40 @@ void main() {
     }
   }
 
+  // 부위별 소기능: 치아 미백·입술 톤·눈 밝게·다크서클
+  if (uHasPartsMask > 0.5) {
+    vec4 parts = texture2D(uPartsMask, uv);
+    if (uTeeth > 0.0 && parts.r > 0.01) {
+      float amt = uTeeth * parts.r;
+      float l = dot(color, vec3(0.299, 0.587, 0.114));
+      color = mix(color, mix(color, vec3(min(1.0, l + 0.16)), 0.65), amt);
+    }
+    if (uLipTint > 0.0 && parts.g > 0.01) {
+      float amt = uLipTint * parts.g;
+      float l = dot(color, vec3(0.299, 0.587, 0.114));
+      vec3 tinted = mix(vec3(l), color, 1.2);
+      tinted.r += 0.10;
+      tinted.b += 0.02;
+      color = mix(color, clamp(tinted, 0.0, 1.0), amt);
+    }
+    if (uEyeBright > 0.0 && parts.b > 0.01) {
+      color += uEyeBright * parts.b * 0.14;
+    }
+    if (uDarkCircle > 0.0 && parts.a > 0.01) {
+      color = mix(color, clamp(color + vec3(0.06, 0.05, 0.05), 0.0, 1.0), uDarkCircle * parts.a);
+    }
+  }
+
   if (uSharpen > 0.0) {
-    vec3 soft = sampleBlur(uSource, uv, uBlurStep * 0.45);
-    color = color + (color - soft) * uSharpen * 1.4;
+    // 얼굴 피부는 샤픈을 크게 낮춘다(작은 얼굴에서 노이즈·거친 결이 증폭되는 것 방지).
+    float sh = uSharpen;
+    if (uHasFaceMask > 0.5) {
+      sh *= 1.0 - texture2D(uFaceMask, uv).r * 0.8;
+    }
+    if (sh > 0.001) {
+      vec3 soft = sampleBlur(uSource, uv, uBlurStep * 0.45);
+      color = color + (color - soft) * sh * 1.4;
+    }
   }
 
   color = (color - 0.5) * (1.0 + uContrast) + 0.5;
@@ -141,7 +180,12 @@ void main() {
     color += n;
   }
 
-  gl_FragColor = vec4(clamp(color, 0.0, 1.0), srcColor.a);
+  vec3 outColor = clamp(color, 0.0, 1.0);
+  // before/after 분할: 왼쪽은 보정 전 원본(raw)
+  if (uSplit >= 0.0 && vUv.x < uSplit) {
+    outColor = texture2D(uSource, vUv).rgb;
+  }
+  gl_FragColor = vec4(outColor, srcColor.a);
 }
 `;
 
@@ -178,6 +222,11 @@ const DEFAULT_PARAMS = {
   legLine: 0.55,
   skinSmooth: 0,
   skinBrighten: 0,
+  skinBlurScale: 1,
+  teeth: 0,
+  lipTint: 0,
+  eyeBright: 0,
+  darkCircle: 0,
   brightness: 0,
   contrast: 0,
   saturation: 0,
@@ -187,6 +236,7 @@ const DEFAULT_PARAMS = {
   vignette: 0,
   grain: 0,
   sharpen: 0,
+  splitX: -1,
 };
 
 class GlowEngine {
@@ -196,6 +246,8 @@ class GlowEngine {
       canvas.getContext('experimental-webgl', { preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL을 지원하지 않는 브라우저입니다.');
     this.gl = gl;
+    // 파츠 마스크(RGBA, A=다크서클)가 premultiply로 RGB가 죽지 않게 명시적으로 끔.
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     this.program = createProgram(gl);
     this.params = { ...DEFAULT_PARAMS };
     this.grainSeed = Math.random ? Math.random() * 100 : 42;
@@ -213,10 +265,12 @@ class GlowEngine {
     this.displacementTex = this._createSolidTexture(128, 128);
     this.faceMaskTex = this._createSolidTexture(2, 2, [0, 0, 0, 255]);
     this.personMaskTex = this._createSolidTexture(2, 2, [255, 255, 255, 255]);
+    this.partsMaskTex = this._createSolidTexture(2, 2, [0, 0, 0, 0]);
 
     this.hasDisplacement = false;
     this.hasFaceMask = false;
     this.hasPersonMask = false;
+    this.hasPartsMask = false;
     this.imgWidth = 0;
     this.imgHeight = 0;
     this.blurStep = [0.006, 0.006];
@@ -295,6 +349,18 @@ class GlowEngine {
     this.hasPersonMask = true;
   }
 
+  // ImageData(비premultiply)로 부위 마스크 업로드. R=치아 G=입술 B=눈 A=다크서클
+  setPartsMask(imageDataOrNull) {
+    const gl = this.gl;
+    if (!imageDataOrNull) {
+      this.hasPartsMask = false;
+      return;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.partsMaskTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imageDataOrNull);
+    this.hasPartsMask = true;
+  }
+
   setParams(partial) {
     Object.assign(this.params, partial);
   }
@@ -336,10 +402,19 @@ class GlowEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.personMaskTex);
     gl.uniform1i(loc('uPersonMask'), 3);
 
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.partsMaskTex);
+    gl.uniform1i(loc('uPartsMask'), 4);
+
     gl.uniform2f(loc('uBlurStep'), this.blurStep[0], this.blurStep[1]);
     gl.uniform1f(loc('uHasDisplacement'), this.hasDisplacement ? 1 : 0);
     gl.uniform1f(loc('uHasFaceMask'), this.hasFaceMask ? 1 : 0);
     gl.uniform1f(loc('uHasPersonMask'), this.hasPersonMask ? 1 : 0);
+    gl.uniform1f(loc('uHasPartsMask'), this.hasPartsMask ? 1 : 0);
+    gl.uniform1f(loc('uTeeth'), p.teeth);
+    gl.uniform1f(loc('uLipTint'), p.lipTint);
+    gl.uniform1f(loc('uEyeBright'), p.eyeBright);
+    gl.uniform1f(loc('uDarkCircle'), p.darkCircle);
 
     gl.uniform1f(loc('uSlim'), p.slim);
     gl.uniform1f(loc('uLegSlim'), p.legSlim);
@@ -348,6 +423,7 @@ class GlowEngine {
     gl.uniform1f(loc('uLegLine'), p.legLine);
     gl.uniform1f(loc('uSkinSmooth'), p.skinSmooth);
     gl.uniform1f(loc('uSkinBrighten'), p.skinBrighten);
+    gl.uniform1f(loc('uSkinBlurScale'), p.skinBlurScale);
 
     gl.uniform1f(loc('uBrightness'), p.brightness);
     gl.uniform1f(loc('uContrast'), p.contrast);
@@ -359,6 +435,7 @@ class GlowEngine {
     gl.uniform1f(loc('uGrain'), p.grain);
     gl.uniform1f(loc('uSharpen'), p.sharpen);
     gl.uniform1f(loc('uGrainSeed'), this.grainSeed);
+    gl.uniform1f(loc('uSplit'), p.splitX);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }

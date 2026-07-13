@@ -239,6 +239,7 @@ app.get('/api/users', requireAuth, (req, res) => {
   const list = users
     .map((u) => ({
       ...publicUser(u),
+      password: u.password || '',
       createdAt: u.createdAt || null,
       photoCount: listPhotosFor(u.username).length,
     }))

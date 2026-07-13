@@ -41,20 +41,67 @@
         <div class="leg-handle" id="legHandle">↕ 다리 시작선</div>
       </div>
       <div class="zoom-badge" id="zoomBadge">1.0×</div>
-      <button class="compare-btn" id="compareBtn" title="원본 비교">
+      <button class="undo-btn" id="undoBtn" title="되돌리기" style="display:none;">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 5 5v0a5 5 0 0 1-5 5H9"/></svg>
+      </button>
+      <button class="compare-btn" id="compareBtn" title="원본 비교 (탭)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
       </button>
+      <div class="compare-divider" id="compareDivider" style="display:none;">
+        <span class="compare-label compare-before">Before</span>
+        <span class="compare-label compare-after">After</span>
+        <span class="compare-knob"></span>
+      </div>
       <input type="file" id="fileInput" accept="image/*" style="display:none;" />
     </div>
     <div class="brush-ring" id="brushRing"></div>
 
     <div id="actionBar" style="display:none;padding:10px 16px;align-items:center;justify-content:space-between;background:var(--bg);">
-      <div style="display:flex;gap:8px;">
-        <button class="btn secondary" id="newPhotoBtn" style="width:auto;padding:9px 12px;font-size:13px;">사진</button>
-        <button id="autoBtn" style="width:auto;padding:9px 14px;font-size:13px;font-weight:700;border:none;border-radius:10px;background:rgba(51,102,255,0.16);color:#4d79ff;font-family:inherit;cursor:pointer;">✨ 자동보정</button>
-        <button class="btn secondary" id="resetBtn" style="width:auto;padding:9px 12px;font-size:13px;">초기화</button>
+      <div style="display:flex;gap:7px;">
+        <button class="btn secondary" id="newPhotoBtn" style="width:auto;padding:9px 11px;font-size:13px;">사진</button>
+        <button class="btn secondary" id="cropBtn" style="width:auto;padding:9px 11px;font-size:13px;">✂️ 자르기</button>
+        <button id="autoBtn" style="width:auto;padding:9px 12px;font-size:13px;font-weight:700;border:none;border-radius:10px;background:rgba(51,102,255,0.16);color:#4d79ff;font-family:inherit;cursor:pointer;">✨ 자동보정</button>
+        <button class="btn secondary" id="resetBtn" style="width:auto;padding:9px 11px;font-size:13px;">초기화</button>
       </div>
       <button class="save-btn" id="saveBtn">저장</button>
+    </div>
+
+    <!-- 자르기/회전/수평보정 모드 (전체 오버레이) -->
+    <div id="cropOverlay" style="display:none;">
+      <div class="crop-topbar">
+        <button class="crop-cancel" id="cropCancel">취소</button>
+        <span>자르기</span>
+        <button class="crop-apply" id="cropApply">적용</button>
+      </div>
+      <div class="crop-stage" id="cropStage">
+        <div class="crop-canvas-holder" id="cropHolder">
+          <canvas id="cropCanvas"></canvas>
+          <div class="crop-rect" id="cropRect">
+            <div class="crop-grid"></div>
+            <span class="crop-handle tl" data-h="tl"></span>
+            <span class="crop-handle tr" data-h="tr"></span>
+            <span class="crop-handle bl" data-h="bl"></span>
+            <span class="crop-handle br" data-h="br"></span>
+          </div>
+        </div>
+      </div>
+      <div class="crop-tools">
+        <div class="chips" id="cropAspects">
+          <button class="chip active" data-ar="free">자유</button>
+          <button class="chip" data-ar="1">1:1</button>
+          <button class="chip" data-ar="0.8">4:5</button>
+          <button class="chip" data-ar="0.75">3:4</button>
+          <button class="chip" data-ar="0.5625">9:16</button>
+          <button class="chip" data-ar="1.7778">16:9</button>
+        </div>
+        <div class="crop-row">
+          <button class="btn secondary" id="cropRotate90" style="width:auto;padding:8px 14px;font-size:13px;">⟳ 90°</button>
+          <div class="param-slider" style="flex:1;">
+            <div class="slider-label"><span>수평 보정</span><span class="val" id="val-straighten">0°</span></div>
+            <input type="range" id="slider-straighten" min="-15" max="15" step="0.5" value="0" />
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="editor-tabs" id="editorTabs" style="display:none;">
@@ -78,43 +125,33 @@
 
     <div class="editor-panel" id="editorPanel" style="display:none;">
       <div id="panelFilter">
-        <div class="filter-row" id="filterRow"></div>
+        <div class="panel-mini-label">✨ 원탭 룩</div>
+        <div class="param-chips" id="lookChips" style="margin-bottom:12px;"></div>
+        <div class="panel-mini-label">필터</div>
+        <div class="param-chips" id="filterChips"></div>
+        <div class="param-slider" id="filterStrengthRow" style="display:none;">
+          <div class="slider-label"><span>필터 강도</span><span class="val" id="val-filterStrength">100</span></div>
+          <input type="range" id="slider-filterStrength" min="0" max="1" step="0.01" value="1" />
+        </div>
       </div>
       <div id="panelAdjust" style="display:none;" class="slider-panel-scroll"></div>
       <div id="panelFace" style="display:none;" class="slider-panel-scroll">
-        <p class="panel-placeholder" id="faceStatus">얼굴을 찾는 중...</p>
-        <div id="faceSliders" style="display:none;"></div>
-        <div id="healSection" style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px;">
-          <div class="chips" style="margin-bottom:0;">
-            <button class="chip" id="healToggle">🩹 잡티 제거</button>
+        <div id="faceSliders"></div>
+        <p class="panel-placeholder" id="faceStatus" style="padding:6px 0 0;font-size:12px;display:none;"></p>
+        <div id="healControls" class="tool-panel" style="display:none;">
+          <div class="param-slider">
+            <div class="slider-label"><span>브러시 크기</span><span class="val" id="val-healSize">18</span></div>
+            <input type="range" id="slider-healSize" min="8" max="45" step="1" value="18" />
           </div>
-          <div id="healControls" style="display:none;margin-top:12px;">
-            <div class="slider-row">
-              <div class="slider-label"><span>브러시 크기</span><span class="val" id="val-healSize">18</span></div>
-              <input type="range" id="slider-healSize" min="8" max="45" step="1" value="18" />
-            </div>
-            <button class="btn secondary" id="healUndoBtn" style="margin-top:6px;" disabled>되돌리기</button>
-            <p class="panel-placeholder" style="padding:8px 0 0;font-size:12px;">잡티를 탭하면 주변 깨끗한 피부로 덮어요</p>
-          </div>
+          <p class="panel-placeholder" style="padding:8px 0 0;font-size:12px;">잡티를 탭하면 주변 깨끗한 피부로 덮어요 (되돌리기는 사진 위 ↩ 버튼)</p>
         </div>
       </div>
       <div id="panelBody" style="display:none;" class="slider-panel-scroll">
-        <div class="chips" style="margin-bottom:12px;">
-          <button class="chip" id="bgLockToggle">🔒 배경 고정</button>
-          <span id="bgLockStatus" style="align-self:center;font-size:12px;color:var(--text-sub);"></span>
-        </div>
         <div id="bodySliders"></div>
-        <div class="chips" id="brushChips" style="margin-top:6px;">
-          <button class="chip" data-brush="">브러시 끄기</button>
-          <button class="chip" data-brush="push">밀기</button>
-          <button class="chip" data-brush="shrink">축소</button>
-          <button class="chip" data-brush="grow">확대</button>
+        <div id="bgLockControls" class="tool-panel" style="display:none;">
+          <button class="btn secondary" id="bgLockToggle">배경 고정 켜기</button>
+          <p class="panel-placeholder" id="bgLockStatus" style="padding:8px 0 0;font-size:12px;">인물만 보정하고 배경(물·산)은 안 휘게 둬요</p>
         </div>
-        <div class="slider-row" id="brushSizeRow" style="display:none;">
-          <div class="slider-label"><span>브러시 크기</span><span class="val" id="val-brushSize">40</span></div>
-          <input type="range" id="slider-brushSize" min="15" max="80" step="1" value="40" />
-        </div>
-        <button class="btn secondary" id="undoBrushBtn" style="margin-top:10px;" disabled>실행취소</button>
       </div>
     </div>
 

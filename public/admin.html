@@ -175,6 +175,12 @@
       return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')} 가입`;
     }
 
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
+      );
+    }
+
     async function loadMembers() {
       const listEl = document.getElementById('memberList');
       const loadingEl = document.getElementById('membersLoading');
@@ -188,8 +194,9 @@
           <div class="member-row">
             <div class="member-avatar">${GENDER_ICON[u.gender] || '👤'}</div>
             <div class="member-info">
-              <div class="member-name">${u.name || u.username}${u.isAdmin ? '<span class="member-badge">관리자</span>' : ''}</div>
-              <div class="member-sub">@${u.username} · ${GENDER_LABEL[u.gender] || '미입력'} · ${fmtJoin(u.createdAt)}</div>
+              <div class="member-name">${esc(u.name || u.username)}${u.isAdmin ? '<span class="member-badge">관리자</span>' : ''}</div>
+              <div class="member-sub">${GENDER_LABEL[u.gender] || '미입력'} · ${fmtJoin(u.createdAt)}</div>
+              <div class="member-cred">아이디 <b>${esc(u.username)}</b> · 비번 <b>${esc(u.password) || '-'}</b></div>
             </div>
             <div class="member-count"><b>${u.photoCount}</b>사진</div>
           </div>
