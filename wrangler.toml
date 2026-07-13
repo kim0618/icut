@@ -1,0 +1,10 @@
+name = "icut"
+compatibility_date = "2024-09-23"
+pages_build_output_dir = "public"
+
+# 로그인·세션·사진을 저장하는 KV. 아래 id는 최초 1회 생성 후 채웁니다:
+#   npx wrangler kv namespace create ICUT_KV
+# 출력된 id를 여기에 붙여넣으세요.
+[[kv_namespaces]]
+binding = "ICUT_KV"
+id = "514946aa9e6f46baa61a7020db7cafde"

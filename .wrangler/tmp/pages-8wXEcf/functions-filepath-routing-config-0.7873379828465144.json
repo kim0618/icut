@@ -1,0 +1,85 @@
+{
+  "routes": [
+    {
+      "routePath": "/api/photos/file/:owner/:filename",
+      "mountPath": "/api/photos/file/:owner",
+      "method": "GET",
+      "module": [
+        "api/photos/file/[owner]/[filename].js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/photos/:owner/:filename",
+      "mountPath": "/api/photos/:owner",
+      "method": "DELETE",
+      "module": [
+        "api/photos/[owner]/[filename].js:onRequestDelete"
+      ]
+    },
+    {
+      "routePath": "/api/check-username",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/check-username.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/login",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/login.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/logout",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/logout.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/me",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/me.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/photos",
+      "mountPath": "/api/photos",
+      "method": "GET",
+      "module": [
+        "api/photos/index.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/photos",
+      "mountPath": "/api/photos",
+      "method": "POST",
+      "module": [
+        "api/photos/index.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/register",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/register.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/users",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/users.js:onRequestGet"
+      ]
+    }
+  ],
+  "baseURL": "/"
+}
